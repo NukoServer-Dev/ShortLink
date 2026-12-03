@@ -33,9 +33,10 @@ const (
 )
 
 type application struct {
-	adminUser  string
-	adminPass  string
-	sessionKey []byte
+	adminUser     string
+	adminPass     string
+	sessionKey    []byte
+	privateAPIKey *string
 }
 
 func main() {
@@ -58,10 +59,17 @@ func main() {
 		log.Fatal("ADMIN_SESSION_KEY は32文字以上で設定してください")
 	}
 
+	privateAPIKey := os.Getenv("PRIVATE_API_KEY")
+	if privateAPIKey != "" {
+		app.privateAPIKey = &privateAPIKey
+		log.Println("プライベートAPIが有効になりました。")
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", app.home)
 	mux.HandleFunc("GET /s/{code}", app.redirect)
 	mux.HandleFunc("POST /api/create", app.create)
+	mux.HandleFunc("POST /private-api/create", app.requirePrivateAPIKey(app.private_create))
 	mux.HandleFunc("GET /admin", app.adminPage)
 	mux.HandleFunc("GET /admin/create", app.requireAdmin(app.adminCreatePage))
 	mux.HandleFunc("POST /api/admin/login", app.adminLogin)
@@ -111,6 +119,38 @@ func (app *application) redirect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (app *application) create(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	var payload models.CreateShortLink
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeError(w, http.StatusBadRequest, "不正なJSON形式です")
+		return
+	}
+	target, err := validateTargetURL(payload.Url)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	for attempt := 0; attempt < 5; attempt++ {
+		code, genErr := lib.GenerateRandomString(10)
+		if genErr != nil {
+			writeError(w, http.StatusInternalServerError, "サーバー側でエラーが発生しました")
+			return
+		}
+		link := models.Links{Code: code, Url: target, CreatorIP: clientIP(r)}
+		if err := lib.DB.Create(&link).Error; err == nil {
+			writeJSON(w, http.StatusCreated, models.CreateResponse{Status: "ok", Code: code})
+			return
+		} else if !strings.Contains(strings.ToLower(err.Error()), "unique") && !strings.Contains(strings.ToLower(err.Error()), "constraint") {
+			log.Printf("短縮URLの保存に失敗しました: %v", err)
+			writeError(w, http.StatusInternalServerError, "サーバー側でエラーが発生しました")
+			return
+		}
+	}
+	writeError(w, http.StatusServiceUnavailable, "現在混み合っています。しばらくしてからお試しください")
+}
+
+func (app *application) private_create(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	var payload models.CreateShortLink
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -230,6 +270,17 @@ func (app *application) adminLogout(w http.ResponseWriter, r *http.Request) {
 	secure := envOr("APP_ENV", "production") == "production"
 	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (app *application) requirePrivateAPIKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		api_key := r.Header.Get("PRIVATE_API_KEY")
+		if !secureEqual(api_key, *app.privateAPIKey) {
+			writeError(w, http.StatusUnauthorized, "ログインしてください")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (app *application) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
